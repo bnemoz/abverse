@@ -2,10 +2,16 @@
 #
 # Source NT germlines (from abstar) are translated to AA FASTA files, then converted
 # to MMseqs2 protein databases. Results are cached under ~/.abverse/germline_dbs/ and
-# invalidated via SHA-256 of the source NT FASTA.
+# invalidated via SHA-256 of the source V/J NT sequences.
+#
+# Two abstar germline layouts are supported:
+#   abstar >= 1.0 : <db>/alleles.tsv (+ manifest.toml), one row per allele across all
+#                   loci, IMGT-gapped; located via abstar.germline.resolve().
+#   abstar <  1.0 : germline_dbs/<receptor>/<species>/ungapped/{v,j}.fasta
 
 from __future__ import annotations
 
+import csv
 import hashlib
 import json
 import os
@@ -83,11 +89,11 @@ def _read_nt_fasta(fasta_path: str) -> dict[str, str]:
     return seqs
 
 
-def _sha256_file(path: str) -> str:
+def _sha256_seqs(seqs: dict[str, str]) -> str:
+    """Order-independent SHA-256 of {gene_name: sequence}, used for cache invalidation."""
     h = hashlib.sha256()
-    with open(path, "rb") as fh:
-        for chunk in iter(lambda: fh.read(65536), b""):
-            h.update(chunk)
+    for name in sorted(seqs):
+        h.update(f"{name}\t{seqs[name]}\n".encode())
     return h.hexdigest()
 
 
@@ -151,8 +157,17 @@ def _build_j_aa_fasta(
 
 # ── Cache management ──────────────────────────────────────────────────────────
 
+def _cache_key(species: str) -> str:
+    """Cache directory name for a database name or path (paths must not escape _CACHE_ROOT)."""
+    if "/" in species or os.sep in species:
+        abs_path = os.path.abspath(os.path.expanduser(species)).rstrip(os.sep)
+        digest = hashlib.sha256(abs_path.encode()).hexdigest()[:12]
+        return f"{os.path.basename(abs_path) or 'db'}-{digest}"
+    return species
+
+
 def _db_dir(species: str, receptor: str, segment: str) -> str:
-    return os.path.join(_CACHE_ROOT, receptor, species, f"{segment}_aa")
+    return os.path.join(_CACHE_ROOT, receptor, _cache_key(species), f"{segment}_aa")
 
 
 def _is_cache_valid(db_dir: str, source_checksum: str) -> bool:
@@ -185,10 +200,97 @@ def _write_cache_artifacts(
 
 # ── Locate source NT germlines from abstar ────────────────────────────────────
 
-def _abstar_ungapped_path(receptor: str, species: str) -> str:
+# abstar >= 1.0 databases hold every locus; the receptor selects which ones we use.
+_RECEPTOR_LOCI: dict[str, tuple[str, ...]] = {
+    "bcr": ("IGH", "IGK", "IGL"),
+    "tcr": ("TRA", "TRB", "TRG", "TRD"),
+}
+
+_ALLELES_TSV_COLUMNS = ("id", "locus", "segment", "sequence_gapped")
+
+
+def _read_alleles_tsv(
+    tsv_path: str,
+    loci: tuple[str, ...],
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Return ({V id: ungapped NT}, {J id: ungapped NT}) from an abstar >= 1.0 alleles.tsv.
+
+    Alleles are keyed by the ``id`` column (unique within a database; equal to the
+    allele name abstar reports as ``v_call``/``j_call`` for single-species databases).
+    The ungapped sequence is the IMGT-gapped sequence with gap characters removed.
+    """
+    v_seqs: dict[str, str] = {}
+    j_seqs: dict[str, str] = {}
+    with open(tsv_path, newline="") as fh:
+        reader = csv.DictReader(fh, delimiter="\t")
+        missing = [c for c in _ALLELES_TSV_COLUMNS if c not in (reader.fieldnames or [])]
+        if missing:
+            raise RuntimeError(
+                f"Unsupported abstar germline database format: {tsv_path} is missing "
+                f"column(s) {', '.join(missing)}"
+            )
+        for row in reader:
+            if row["locus"] not in loci:
+                continue
+            segment = row["segment"].upper()
+            if segment == "V":
+                target = v_seqs
+            elif segment == "J":
+                target = j_seqs
+            else:
+                continue
+            target[row["id"]] = row["sequence_gapped"].replace(".", "").replace("-", "")
+    return v_seqs, j_seqs
+
+
+def _load_legacy_fasta(species: str, receptor: str) -> tuple[dict[str, str], dict[str, str], str]:
+    """abstar < 1.0: germline_dbs/<receptor>/<species>/ungapped/{v,j}.fasta."""
     import abstar
-    base = os.path.dirname(abstar.__file__)
-    return os.path.join(base, "germline_dbs", receptor, species, "ungapped")
+
+    ungapped_dir = os.path.join(
+        os.path.dirname(abstar.__file__), "germline_dbs", receptor, species, "ungapped"
+    )
+    v_fasta_path = os.path.join(ungapped_dir, "v.fasta")
+    j_fasta_path = os.path.join(ungapped_dir, "j.fasta")
+    if not os.path.isfile(v_fasta_path):
+        raise FileNotFoundError(f"V germline FASTA not found: {v_fasta_path}")
+    if not os.path.isfile(j_fasta_path):
+        raise FileNotFoundError(f"J germline FASTA not found: {j_fasta_path}")
+    return _read_nt_fasta(v_fasta_path), _read_nt_fasta(j_fasta_path), ungapped_dir
+
+
+def _load_germline_nt(species: str, receptor: str) -> tuple[dict[str, str], dict[str, str], str]:
+    """Return ({V name: NT}, {J name: NT}, source_path) from the installed abstar.
+
+    With abstar >= 1.0, ``species`` is anything ``abstar.germline.resolve`` accepts:
+    a built-in database name (``human``, ``macaque``, ``c57bl6``, ``balbc``,
+    ``human+c57bl6``), a user-built database name, or a database directory path.
+    """
+    receptor = receptor.lower()
+    if receptor not in _RECEPTOR_LOCI:
+        raise ValueError(
+            f"Unsupported receptor {receptor!r}; expected one of {sorted(_RECEPTOR_LOCI)}"
+        )
+
+    try:
+        from abstar import germline as abstar_germline  # abstar >= 1.0
+    except ImportError:
+        abstar_germline = None
+
+    if abstar_germline is None or not hasattr(abstar_germline, "resolve"):
+        v_seqs, j_seqs, source = _load_legacy_fasta(species, receptor)
+    else:
+        db_dir, _kind = abstar_germline.resolve(species)
+        source = os.path.join(str(db_dir), "alleles.tsv")
+        v_seqs, j_seqs = _read_alleles_tsv(source, _RECEPTOR_LOCI[receptor])
+
+    for segment, seqs in (("V", v_seqs), ("J", j_seqs)):
+        if not seqs:
+            raise ValueError(
+                f"No {receptor.upper()} {segment} genes found in germline database "
+                f"{species!r} ({source})"
+            )
+    return v_seqs, j_seqs, source
 
 
 # ── Public API ────────────────────────────────────────────────────────────────
@@ -209,31 +311,23 @@ def build_germline_aa_db(
         v_db_path, j_db_path     — MMseqs2 DB prefixes
         v_nt_seqs, j_nt_seqs    — {gene_name: nt_sequence}
         v_frame_map, j_frame_map — {gene_name: reading_frame_int}
+        germline_source          — path of the abstar germline file(s) used
     """
-    ungapped_dir = _abstar_ungapped_path(receptor, species)
-    v_fasta_path = os.path.join(ungapped_dir, "v.fasta")
-    j_fasta_path = os.path.join(ungapped_dir, "j.fasta")
-
-    if not os.path.isfile(v_fasta_path):
-        raise FileNotFoundError(f"V germline FASTA not found: {v_fasta_path}")
-    if not os.path.isfile(j_fasta_path):
-        raise FileNotFoundError(f"J germline FASTA not found: {j_fasta_path}")
-
-    v_nt_seqs = _read_nt_fasta(v_fasta_path)
-    j_nt_seqs = _read_nt_fasta(j_fasta_path)
+    v_nt_seqs, j_nt_seqs, source = _load_germline_nt(species, receptor)
 
     result: dict = {
         "v_nt_seqs": v_nt_seqs,
         "j_nt_seqs": j_nt_seqs,
+        "germline_source": source,
     }
 
-    for segment, nt_seqs, source_fasta, build_fn in [
-        ("v", v_nt_seqs, v_fasta_path, _build_v_aa_fasta),
-        ("j", j_nt_seqs, j_fasta_path, _build_j_aa_fasta),
+    for segment, nt_seqs, build_fn in [
+        ("v", v_nt_seqs, _build_v_aa_fasta),
+        ("j", j_nt_seqs, _build_j_aa_fasta),
     ]:
         db_dir = _db_dir(species, receptor, segment)
         db_prefix = os.path.join(db_dir, "mmseqs_db")
-        checksum = _sha256_file(source_fasta)
+        checksum = _sha256_seqs(nt_seqs)
 
         if not force_rebuild and _is_cache_valid(db_dir, checksum):
             with open(os.path.join(db_dir, "frame_map.json")) as fh:

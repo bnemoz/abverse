@@ -12,7 +12,7 @@
 
 ## Why abverse?
 
-`abstar` requires nucleotide input. Researchers with AA sequences have two options:
+Researchers often have only the amino acid sequence of an antibody, but need a nucleotide sequence: for nucleotide-level annotation and mutation analysis, gene synthesis, or any tool that requires NT input. `abstar` ≥ 1.1 can annotate amino acid input directly, but it never generates or returns a nucleotide sequence, let alone one that resembles the germline genes. That leaves two options:
 
 1. **Naive reverse-translation** → pick any codon per amino acid → run abstar → get inflated mutation counts and unreliable CDR boundaries because every codon choice that differs from germline looks like a mutation.
 2. **abverse** → single-pass algorithm → germline-faithful NT → feed directly into `abstar.run()`.
@@ -27,7 +27,7 @@ The abverse approach is **provably optimal**: for each codon position aligned to
 pip install abverse
 ```
 
-**Requirements:** Python ≥ 3.10, [abutils](https://github.com/briney/abutils) ≥ 0.5.1, [abstar](https://github.com/briney/abstar) (for germline databases), [polars](https://pola.rs/) ≥ 0.20, MMseqs2 (bundled via abutils).
+**Requirements:** Python ≥ 3.10, [abstar](https://github.com/briney/abstar) (germline databases; ≥ 1.1 on Python ≥ 3.11, 0.x on Python 3.10), [abutils](https://github.com/briney/abutils) ≥ 0.5.1, [polars](https://pola.rs/) ≥ 0.20, MMseqs2 (bundled via abutils). All are installed automatically.
 
 ---
 
@@ -44,9 +44,12 @@ aa_seqs = abutils.io.read_fasta("antibodies_aa.fasta")
 # Reverse-translate to germline-faithful NT sequences
 nt_seqs = abverse.reverse_translate(aa_seqs)
 
-# Feed directly into abstar — results will have meaningful mutation counts
-results = abstar.run(nt_seqs)
+# Feed into abstar — results will have meaningful mutation counts.
+# abstar >= 1.1 takes (id, sequence) pairs and returns a polars DataFrame (AIRR columns).
+results = abstar.run([(s.id, s.sequence) for s in nt_seqs])
 ```
+
+With abstar < 1.0 (Python 3.10), pass the sequences directly: `abstar.run(nt_seqs)`.
 
 The returned `nt_seqs` is a `list[abutils.Sequence]`. Each sequence carries three annotations:
 
@@ -65,8 +68,8 @@ The returned `nt_seqs` is a `list[abutils.Sequence]`. Each sequence carries thre
 ```python
 abverse.reverse_translate(
     sequences,              # FASTA path | list[str] | list[abutils.Sequence]
-    species="human",        # germline species
-    receptor="bcr",         # receptor type
+    species="human",        # abstar germline database: human, macaque, c57bl6, balbc, ...
+    receptor="bcr",         # "bcr" (IGH/IGK/IGL) or "tcr" (TRA/TRB/TRG/TRD)
     n_processes=None,       # worker processes (default: cpu_count)
     threads=None,           # MMseqs2 threads
     chunksize=500,          # sequences per worker batch
@@ -78,7 +81,7 @@ abverse.reverse_translate(
 
 ### `abverse.build_germline_aa_db(species, receptor, force_rebuild)`
 
-Pre-builds (or validates the cache of) the germline amino acid databases used internally. Call this once on first install to populate `~/.abverse/germline_dbs/`. Subsequent calls reuse the cache unless the source germline files change (SHA-256 invalidation).
+Pre-builds (or validates the cache of) the germline amino acid databases used internally. Call this once on first install to populate `~/.abverse/germline_dbs/`. Subsequent calls reuse the cache unless the source germline sequences change (SHA-256 invalidation).
 
 ---
 
@@ -106,7 +109,9 @@ Pre-builds (or validates the cache of) the germline amino acid databases used in
 
 ### Germline database cache
 
-On first use, abverse translates abstar's nucleotide V/J germlines to amino acid FASTA files, builds MMseqs2 protein databases, and caches everything under `~/.abverse/germline_dbs/`. The cache is automatically invalidated and rebuilt if abstar's germline files change (checked via SHA-256).
+On first use, abverse translates abstar's nucleotide V/J germlines to amino acid FASTA files, builds MMseqs2 protein databases, and caches everything under `~/.abverse/germline_dbs/`. The cache is automatically invalidated and rebuilt if abstar's germline sequences change (checked via SHA-256).
+
+Germlines are read from whichever abstar is installed: with abstar ≥ 1.0, the database is located via `abstar.germline.resolve()`, so `species` can also name a user-built abstar database (`abstar germline build`) or a database directory path; with abstar < 1.0, the legacy `germline_dbs/<receptor>/<species>/ungapped/` FASTA files are used.
 
 Frame detection for J genes uses the conserved `WG.G` (IGH) / `FG.G` (IGK/IGL) motif; a stop-free-frame fallback covers unusual alleles.
 
@@ -134,10 +139,10 @@ Tested on 100 real human BCR sequences with known germline assignments:
 |---|---|---|
 | V-gene family agreement | ≥ 90% | 90% |
 | J-gene family agreement | ≥ 80% | 80% |
-| Exact V-call match | 75% | informational |
+| Exact V-call match | 91% (abstar 1.1) · 75% (abstar 0.7) | informational |
 | Exact J-call match | 91% | informational |
 
-The exact V-call rate of 75% reflects the fundamental ambiguity of assigning a specific allele from amino acid sequence alone (multiple alleles can share the same AA sequence). Gene-family agreement — the metric that matters for mutation analysis — passes comfortably.
+The exact V-call rate (75% with abstar 0.7; 91% with abstar 1.1) reflects the fundamental ambiguity of assigning a specific allele from amino acid sequence alone (multiple alleles can share the same AA sequence). Gene-family agreement — the metric that matters for mutation analysis — passes comfortably.
 
 ---
 
