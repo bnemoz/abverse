@@ -6,6 +6,7 @@ Ground-truth V/J calls are obtained by running abstar on the original NT sequenc
 Pass criterion: ≥ 90% V-gene family agreement and ≥ 80% J-gene family agreement.
 """
 
+import importlib.metadata
 import os
 import re
 from collections import defaultdict
@@ -25,6 +26,24 @@ pytestmark = pytest.mark.skipif(
     not os.path.isfile(FASTA_PATH),
     reason=f"Integration test FASTA not found: {FASTA_PATH}",
 )
+
+_ABSTAR_V1 = int(importlib.metadata.version("abstar").split(".")[0]) >= 1
+
+
+def _abstar_calls(records: list[tuple[str, str]]) -> dict[str, tuple[Optional[str], Optional[str]]]:
+    """Annotate (id, nt_sequence) records with abstar; return {seq_id: (v_call, j_call)}."""
+    if _ABSTAR_V1:
+        # abstar >= 1.0: takes (id, sequence) tuples, returns a polars DataFrame
+        df = abstar.run(records)
+        return {
+            row["sequence_id"]: (row.get("v_call"), row.get("j_call"))
+            for row in df.iter_rows(named=True)
+        }
+    # abstar < 1.0: takes abutils.Sequence objects, returns Sequence(s)
+    results = abstar.run([abutils.Sequence(seq, id=sid) for sid, seq in records])
+    if isinstance(results, abutils.Sequence):
+        results = [results]
+    return {r["sequence_id"]: (r.get("v_call"), r.get("j_call")) for r in results}
 
 
 # ── FASTA parser ──────────────────────────────────────────────────────────────
@@ -113,15 +132,7 @@ def aa_seqs(parsed_seqs):
 @pytest.fixture(scope="module")
 def ground_truth_calls(nt_seqs):
     """Run abstar on original NT sequences; return {seq_id: (v_call, j_call)}."""
-    seqs = [abutils.Sequence(seq, id=sid) for sid, seq in nt_seqs.items()]
-    results = abstar.run(seqs)
-    if isinstance(results, abutils.Sequence):
-        results = [results]
-    calls: dict[str, tuple[Optional[str], Optional[str]]] = {}
-    for result in results:
-        sid = result["sequence_id"]
-        calls[sid] = (result.get("v_call"), result.get("j_call"))
-    return calls
+    return _abstar_calls(list(nt_seqs.items()))
 
 
 @pytest.fixture(scope="module")
@@ -134,14 +145,7 @@ def revtrans_results(aa_seqs):
 @pytest.fixture(scope="module")
 def revtrans_calls(revtrans_results):
     """Run abstar on the reverse-translated NT sequences; return {seq_id: (v_call, j_call)}."""
-    results = abstar.run(revtrans_results)
-    if isinstance(results, abutils.Sequence):
-        results = [results]
-    calls: dict[str, tuple[Optional[str], Optional[str]]] = {}
-    for result in results:
-        sid = result["sequence_id"]
-        calls[sid] = (result.get("v_call"), result.get("j_call"))
-    return calls
+    return _abstar_calls([(s.id, s.sequence) for s in revtrans_results])
 
 
 # ── Tests ─────────────────────────────────────────────────────────────────────

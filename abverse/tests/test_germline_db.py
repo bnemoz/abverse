@@ -7,7 +7,10 @@ import pytest
 from abverse._germline_db import (
     _build_j_aa_fasta,
     _build_v_aa_fasta,
+    _db_dir,
     _detect_j_frame,
+    _load_germline_nt,
+    _read_alleles_tsv,
     _read_nt_fasta,
     _translate_nt,
     build_germline_aa_db,
@@ -15,27 +18,91 @@ from abverse._germline_db import (
 
 
 @pytest.fixture(scope="module")
-def v_fasta_path():
-    import abstar
-    base = os.path.dirname(abstar.__file__)
-    return os.path.join(base, "germline_dbs", "bcr", "human", "ungapped", "v.fasta")
+def human_bcr_germlines():
+    # Works with both abstar >= 1.0 (alleles.tsv) and abstar < 1.0 (ungapped FASTA).
+    return _load_germline_nt("human", "bcr")
 
 
 @pytest.fixture(scope="module")
-def j_fasta_path():
-    import abstar
-    base = os.path.dirname(abstar.__file__)
-    return os.path.join(base, "germline_dbs", "bcr", "human", "ungapped", "j.fasta")
+def v_nt_seqs(human_bcr_germlines):
+    return human_bcr_germlines[0]
 
 
 @pytest.fixture(scope="module")
-def v_nt_seqs(v_fasta_path):
-    return _read_nt_fasta(v_fasta_path)
+def j_nt_seqs(human_bcr_germlines):
+    return human_bcr_germlines[1]
 
 
-@pytest.fixture(scope="module")
-def j_nt_seqs(j_fasta_path):
-    return _read_nt_fasta(j_fasta_path)
+_TSV_HEADER = "id\tname\tgene\tlocus\tsegment\tspecies\tfunctionality\tsequence_gapped\tanchor\tsource\tusage\n"
+
+
+def _tsv_row(allele_id, locus, segment, seq):
+    gene = allele_id.split("*")[0]
+    return f"{allele_id}\t{allele_id}\t{gene}\t{locus}\t{segment}\thuman\tF\t{seq}\t\tsrc\t\n"
+
+
+class TestReadAllelesTsv:
+    @pytest.fixture
+    def tsv(self, tmp_path):
+        path = tmp_path / "alleles.tsv"
+        path.write_text(
+            _TSV_HEADER
+            + _tsv_row("IGHV1-2*02", "IGH", "V", "CAG...GTG")
+            + _tsv_row("IGKV1-5*01", "IGK", "V", "GAC..ATC")
+            + _tsv_row("IGHD3-3*01", "IGH", "D", "GTATTACGAT")
+            + _tsv_row("IGHJ4*02", "IGH", "J", "ACTACTTTGACTACTGGGGC")
+            + _tsv_row("IGHG1*01", "IGH", "C", "GCCTCCACC")
+            + _tsv_row("TRBV2*01", "TRB", "V", "GAACCT...GAA")
+            + _tsv_row("TRBJ1-1*01", "TRB", "J", "TGAACACTGAAGCTTTCTTTGGA")
+        )
+        return str(path)
+
+    def test_bcr_filters_loci_and_segments(self, tsv):
+        v, j = _read_alleles_tsv(tsv, ("IGH", "IGK", "IGL"))
+        assert set(v) == {"IGHV1-2*02", "IGKV1-5*01"}
+        assert set(j) == {"IGHJ4*02"}
+
+    def test_tcr_filters_loci(self, tsv):
+        v, j = _read_alleles_tsv(tsv, ("TRA", "TRB", "TRG", "TRD"))
+        assert set(v) == {"TRBV2*01"}
+        assert set(j) == {"TRBJ1-1*01"}
+
+    def test_gaps_stripped(self, tsv):
+        v, _ = _read_alleles_tsv(tsv, ("IGH", "IGK", "IGL"))
+        assert v["IGHV1-2*02"] == "CAGGTG"
+        assert v["IGKV1-5*01"] == "GACATC"
+
+    def test_missing_columns_raise(self, tmp_path):
+        path = tmp_path / "alleles.tsv"
+        path.write_text("id\tlocus\tsegment\nIGHV1-2*02\tIGH\tV\n")
+        with pytest.raises(RuntimeError, match="sequence_gapped"):
+            _read_alleles_tsv(str(path), ("IGH",))
+
+
+class TestLoadGermlineNt:
+    def test_human_bcr_has_v_and_j(self, v_nt_seqs, j_nt_seqs):
+        assert any(name.startswith("IGHV") for name in v_nt_seqs)
+        assert any(name.startswith("IGKV") for name in v_nt_seqs)
+        assert any(name.startswith("IGHJ") for name in j_nt_seqs)
+        assert not any(name.startswith("TR") for name in v_nt_seqs)
+
+    def test_unknown_receptor_raises(self):
+        with pytest.raises(ValueError, match="receptor"):
+            _load_germline_nt("human", "xcr")
+
+
+class TestCacheDir:
+    def test_name_stays_under_cache_root(self, tmp_path, monkeypatch):
+        import abverse._germline_db as gdb
+        monkeypatch.setattr(gdb, "_CACHE_ROOT", str(tmp_path))
+        assert _db_dir("human", "bcr", "v") == os.path.join(str(tmp_path), "bcr", "human", "v_aa")
+
+    def test_path_stays_under_cache_root(self, tmp_path, monkeypatch):
+        import abverse._germline_db as gdb
+        monkeypatch.setattr(gdb, "_CACHE_ROOT", str(tmp_path / "cache"))
+        d = _db_dir("/data/germlines/mydb", "bcr", "v")
+        assert d.startswith(str(tmp_path / "cache") + os.sep)
+        assert os.path.basename(os.path.dirname(d)).startswith("mydb-")
 
 
 class TestReadFasta:

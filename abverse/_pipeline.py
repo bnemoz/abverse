@@ -194,9 +194,13 @@ def reverse_translate(
         * **abutils.Sequence** (single or iterable).
         * **Iterable of plain strings** (sequences only; IDs auto-assigned).
     species:
-        Germline species.  Currently only 'human' is supported.
+        abstar germline database.  With abstar >= 1.0: a built-in name
+        ('human', 'macaque', 'c57bl6', 'balbc', 'human+c57bl6'), a user-built
+        database name, or a database directory path.  With abstar < 1.0: a
+        directory name under abstar's ``germline_dbs/<receptor>/``.
+        Validated with 'human'.
     receptor:
-        Receptor type.  Currently only 'bcr' is supported.
+        'bcr' (IGH/IGK/IGL) or 'tcr' (TRA/TRB/TRG/TRD).  Validated with 'bcr'.
     n_processes:
         Number of worker processes for parallel reconstruction.
         Defaults to os.cpu_count().
